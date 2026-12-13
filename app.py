@@ -1,5 +1,7 @@
+import base64
 import json
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import pandas as pd
@@ -14,9 +16,10 @@ st.set_page_config(
     layout="wide",
 )
 
-# 在这里改成你自己的 Favorite 分组（每组最多10只，用逗号分隔）
-FAVORITE_GROUP_1 = "AMAT, MU, NVDA, TSM, STM, 0981.HK, 9988.HK"
-FAVORITE_GROUP_2 = "ME8U.SI, 601985.SS, GOOGL, MSFT"
+DEFAULT_FAVORITES = {
+    "核心自选": "AMAT, MU, NVDA, TSM, STM, 0981.HK, 9988.HK",
+    "收息与观察": "ME8U.SI, 601985.SS, GOOGL, MSFT",
+}
 
 ALIAS_HINTS = {
     "micron": [("MU", "Micron Technology, Inc.", "NASDAQ", "EQUITY")],
@@ -32,8 +35,104 @@ ALIAS_HINTS = {
     "应用材料": [("AMAT", "Applied Materials, Inc.", "NASDAQ", "EQUITY")],
 }
 
+
+# ---------------------------------------------------------
+# 0. Favorite 持久化读写（优先 GitHub favorites.json，无 Token 时退回会话内存）
+# ---------------------------------------------------------
+def _gh_config() -> tuple[str, str, str, str]:
+    token = str(st.secrets.get("GITHUB_TOKEN", "") or "").strip()
+    repo = str(st.secrets.get("GITHUB_REPO", "Leo7336/stock-ai") or "").strip()
+    branch = str(st.secrets.get("GITHUB_BRANCH", "main") or "main").strip()
+    path = str(st.secrets.get("FAVORITES_PATH", "favorites.json") or "favorites.json").strip().lstrip("/")
+    return token, repo, branch, path
+
+
+def _gh_request(method: str, url: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "streamlit-stock-ai",
+    }
+    data_bytes = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            body = resp.read().decode("utf-8")
+            return resp.status, json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="ignore")
+        try:
+            parsed = json.loads(body) if body else {}
+        except Exception:
+            parsed = {"message": body}
+        return e.code, parsed
+
+
+def load_favorites_from_github() -> tuple[dict[str, str], str | None, str]:
+    token, repo, branch, path = _gh_config()
+    if not token or not repo:
+        return dict(DEFAULT_FAVORITES), None, "未配置 GITHUB_TOKEN，当前仅在本次会话中修改（刷新会重置）。"
+
+    url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(branch)}"
+    status, data = _gh_request("GET", url, token)
+    if status == 200 and "content" in data:
+        raw_json = base64.b64decode(data["content"]).decode("utf-8")
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, dict) and parsed:
+            cleaned = {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip()}
+            return cleaned or dict(DEFAULT_FAVORITES), data.get("sha"), f"已从 GitHub ({path}) 读取自选分组。"
+    if status == 404:
+        return dict(DEFAULT_FAVORITES), None, f"仓库中尚无 {path}，保存时将自动创建。"
+    return dict(DEFAULT_FAVORITES), None, f"读取 {path} 失败（HTTP {status}），暂用默认分组。"
+
+
+def save_favorites_to_github(fav_dict: dict[str, str], sha: str | None) -> tuple[bool, str, str | None]:
+    token, repo, branch, path = _gh_config()
+    if not token or not repo:
+        return False, "未配置 GITHUB_TOKEN，无法写入仓库；已更新当前页面会话。", sha
+
+    url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(path)}"
+    # 先查最新 sha，避免外部改动导致冲突
+    get_status, get_data = _gh_request("GET", f"{url}?ref={urllib.parse.quote(branch)}", token)
+    latest_sha = get_data.get("sha") if get_status == 200 else sha
+
+    encoded = base64.b64encode(
+        json.dumps(fav_dict, ensure_ascii=False, indent=2).encode("utf-8")
+    ).decode("ascii")
+
+    payload = {
+        "message": "Update favorite stock groups",
+        "content": encoded,
+        "branch": branch,
+    }
+    if latest_sha:
+        payload["sha"] = latest_sha
+
+    put_status, put_data = _gh_request("PUT", url, token, payload=payload)
+    if put_status in (200, 201):
+        new_sha = (put_data.get("content") or {}).get("sha") or latest_sha
+        return True, f"已保存到 GitHub {path}。", new_sha
+
+    err_msg = put_data.get("message") or f"HTTP {put_status}"
+    return False, f"保存失败：{err_msg}", latest_sha
+
+
+if "favorites" not in st.session_state:
+    loaded_fav, loaded_sha, fav_msg = load_favorites_from_github()
+    st.session_state["favorites"] = loaded_fav
+    st.session_state["favorites_sha"] = loaded_sha
+    st.session_state["favorites_status"] = fav_msg
+
+first_group_name = next(iter(st.session_state["favorites"].keys()))
+if "active_fav_group" not in st.session_state or st.session_state["active_fav_group"] not in st.session_state["favorites"]:
+    st.session_state["active_fav_group"] = first_group_name
 if "tickers_input" not in st.session_state:
-    st.session_state["tickers_input"] = FAVORITE_GROUP_1
+    st.session_state["tickers_input"] = st.session_state["favorites"][st.session_state["active_fav_group"]]
 if "search_candidates" not in st.session_state:
     st.session_state["search_candidates"] = []
 if "search_status" not in st.session_state:
@@ -448,7 +547,7 @@ def ask_ai_analysis(
 
 
 # ---------------------------------------------------------
-# 5. 主界面：关键字查代码 + 先出财务简报 + 后跑 AI 分析
+# 5. 主界面：关键字查代码 + 可保存 Favorite 分组 + 先出财务简报 + 后跑 AI 分析
 # ---------------------------------------------------------
 st.title("📊 多市场股票批量排雷与周期分析（最多10只）")
 
@@ -493,16 +592,87 @@ with st.expander("🔍 用关键字搜公司代码（支持中/英文公司名�
                 append_tickers_to_input(picked_symbols)
                 st.rerun()
 
-col_act1, col_act2, col_act3, _ = st.columns([2, 2, 2, 4])
+with st.expander("⭐ 我的 Favorite 分组管理（支持增删改并保存到 GitHub）", expanded=True):
+    fav_dict: dict[str, str] = st.session_state["favorites"]
+    group_names = list(fav_dict.keys())
+    cur_group = st.session_state.get("active_fav_group", group_names[0])
+    if cur_group not in fav_dict:
+        cur_group = group_names[0]
+
+    col_g1, col_g2, col_g3 = st.columns([3, 2, 2])
+    with col_g1:
+        selected_group = st.selectbox(
+            "选择 Favorite 分组",
+            options=group_names,
+            index=group_names.index(cur_group),
+        )
+        if selected_group != st.session_state.get("active_fav_group"):
+            st.session_state["active_fav_group"] = selected_group
+            st.session_state["tickers_input"] = fav_dict[selected_group]
+            st.rerun()
+
+    with col_g2:
+        if st.button("📥 载入该组到输入框", use_container_width=True):
+            st.session_state["tickers_input"] = fav_dict[selected_group]
+            st.rerun()
+
+    with col_g3:
+        if st.button("💾 把当前输入框存为该组", use_container_width=True):
+            cleaned_list = parse_tickers(st.session_state.get("tickers_input", ""), max_count=10)
+            if not cleaned_list:
+                st.warning("当前输入框没有有效股票代码。")
+            else:
+                fav_dict[selected_group] = ", ".join(cleaned_list)
+                st.session_state["favorites"] = fav_dict
+                ok, msg, new_sha = save_favorites_to_github(fav_dict, st.session_state.get("favorites_sha"))
+                st.session_state["favorites_sha"] = new_sha
+                st.session_state["favorites_status"] = msg
+                if ok:
+                    st.success(msg)
+                else:
+                    st.info(msg)
+
+    col_n1, col_n2, col_n3 = st.columns([3, 2, 2])
+    with col_n1:
+        new_group_name = st.text_input(
+            "新建或重命名分组名称",
+            placeholder="例如：半导体设备、新加坡REITs",
+        )
+    with col_n2:
+        if st.button("➕ 新建分组（用当前代码）", use_container_width=True):
+            g_name = (new_group_name or "").strip()
+            if not g_name:
+                st.warning("先填一个新分组名称。")
+            else:
+                cleaned_list = parse_tickers(st.session_state.get("tickers_input", ""), max_count=10)
+                fav_dict[g_name] = ", ".join(cleaned_list) if cleaned_list else "GOOGL, MSFT"
+                st.session_state["favorites"] = fav_dict
+                st.session_state["active_fav_group"] = g_name
+                st.session_state["tickers_input"] = fav_dict[g_name]
+                ok, msg, new_sha = save_favorites_to_github(fav_dict, st.session_state.get("favorites_sha"))
+                st.session_state["favorites_sha"] = new_sha
+                st.session_state["favorites_status"] = msg
+                st.rerun()
+    with col_n3:
+        if st.button("🗑️ 删除当前分组", use_container_width=True):
+            if len(fav_dict) <= 1:
+                st.warning("至少保留 1 个 Favorite 分组。")
+            else:
+                del fav_dict[selected_group]
+                next_g = next(iter(fav_dict.keys()))
+                st.session_state["favorites"] = fav_dict
+                st.session_state["active_fav_group"] = next_g
+                st.session_state["tickers_input"] = fav_dict[next_g]
+                ok, msg, new_sha = save_favorites_to_github(fav_dict, st.session_state.get("favorites_sha"))
+                st.session_state["favorites_sha"] = new_sha
+                st.session_state["favorites_status"] = msg
+                st.rerun()
+
+    if st.session_state.get("favorites_status"):
+        st.caption(st.session_state["favorites_status"])
+
+col_act1, _ = st.columns([2, 8])
 with col_act1:
-    if st.button("⭐ Favorite 组1"):
-        st.session_state["tickers_input"] = FAVORITE_GROUP_1
-        st.rerun()
-with col_act2:
-    if st.button("⭐ Favorite 组2"):
-        st.session_state["tickers_input"] = FAVORITE_GROUP_2
-        st.rerun()
-with col_act3:
     if st.button("🧹 清空输入框"):
         st.session_state["tickers_input"] = ""
         st.rerun()
