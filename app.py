@@ -14,8 +14,9 @@ st.set_page_config(
     layout="wide",
 )
 
-# 在这里改成你自己的 Favorite 公司代码（逗号分隔，最多10只）
-MY_FAVORITE_TICKERS = "AMAT, MU, NVDA, TSM, STM, 0981.HK, ME8U.SI, 9988.HK"
+# 在这里改成你自己的 Favorite 分组（每组最多10只，用逗号分隔）
+FAVORITE_GROUP_1 = "AMAT, MU, NVDA, TSM, STM, 0981.HK, 9988.HK"
+FAVORITE_GROUP_2 = "ME8U.SI, 601985.SS, GOOGL, MSFT"
 
 ALIAS_HINTS = {
     "micron": [("MU", "Micron Technology, Inc.", "NASDAQ", "EQUITY")],
@@ -32,7 +33,7 @@ ALIAS_HINTS = {
 }
 
 if "tickers_input" not in st.session_state:
-    st.session_state["tickers_input"] = MY_FAVORITE_TICKERS
+    st.session_state["tickers_input"] = FAVORITE_GROUP_1
 if "search_candidates" not in st.session_state:
     st.session_state["search_candidates"] = []
 if "search_status" not in st.session_state:
@@ -454,156 +455,4 @@ st.title("📊 多市场股票批量排雷与周期分析（最多10只）")
 with st.expander("🔍 用关键字搜公司代码（支持中/英文公司名或关键词）", expanded=True):
     col_kw, col_btn = st.columns([4, 1])
     with col_kw:
-        keyword = st.text_input(
-            "输入公司名或关键字",
-            placeholder="例如：micron、腾讯、Mapletree、中芯",
-            label_visibility="collapsed",
-        )
-    with col_btn:
-        do_search = st.button("搜索代码", use_container_width=True)
-
-    if do_search:
-        with st.spinner("正在搜索匹配的公司代码..."):
-            rows, status_msg = search_companies_by_keyword(keyword, max_results=8)
-            st.session_state["search_candidates"] = rows
-            st.session_state["search_status"] = status_msg
-
-    if st.session_state.get("search_status"):
-        st.caption(st.session_state["search_status"])
-
-    candidates = st.session_state.get("search_candidates", [])
-    if candidates:
-        st.dataframe(pd.DataFrame(candidates), use_container_width=True, hide_index=True)
-        option_labels = [
-            f"{c['代码']} | {c['名称']} ({c['市场/交易所']})" for c in candidates
-        ]
-        label_to_symbol = {
-            option_labels[i]: candidates[i]["代码"] for i in range(len(candidates))
-        }
-        picked_labels = st.multiselect(
-            "勾选要加入分析的代码：",
-            options=option_labels,
-        )
-        if st.button("➕ 加入下方股票代码框"):
-            picked_symbols = [label_to_symbol[lbl] for lbl in picked_labels]
-            if not picked_symbols:
-                st.warning("请先勾选至少 1 个搜索结果。")
-            else:
-                append_tickers_to_input(picked_symbols)
-                st.rerun()
-
-col_act1, col_act2, _ = st.columns([2, 2, 6])
-with col_act1:
-    if st.button("⭐ 载入我的 Favorite"):
-        st.session_state["tickers_input"] = MY_FAVORITE_TICKERS
-        st.rerun()
-with col_act2:
-    if st.button("🧹 清空输入框"):
-        st.session_state["tickers_input"] = ""
-        st.rerun()
-
-raw_tickers = st.text_area(
-    "输入股票代码（用逗号或换行分隔，最多10只，可随时修改）：",
-    key="tickers_input",
-    height=90,
-)
-
-start_btn = st.button("🚀 先出财务简报并开始批量分析", type="primary")
-
-brief_section = st.container()
-ai_section = st.container()
-
-if start_btn:
-    tickers = parse_tickers(raw_tickers, max_count=10)
-    if not tickers:
-        st.error("请至少输入 1 只有效的股票代码。")
-        st.stop()
-
-    use_fh = data_source_mode == "yfinance 优先 + Finnhub 补缺"
-    overview_rows = []
-    valid_metrics = []
-
-    with brief_section:
-        st.subheader("1 客观财务简报与重要指标")
-        brief_placeholder = st.empty()
-        brief_progress = st.progress(0, text="正在拉取财务简报与核心指标...")
-
-        for idx, ticker in enumerate(tickers):
-            brief_progress.progress(
-                idx / len(tickers),
-                text=f"正在拉取指标 ({idx + 1}/{len(tickers)})：{ticker}",
-            )
-            try:
-                metrics = fetch_stock_metrics(
-                    ticker,
-                    use_finnhub=use_fh,
-                    finnhub_token=finnhub_key,
-                )
-                overview_rows.append(metrics)
-                valid_metrics.append(metrics)
-            except Exception as e:
-                overview_rows.append({
-                    "股票代码": ticker,
-                    "硬规则排雷": f"行情/财务拉取异常：{e}",
-                })
-
-            brief_placeholder.dataframe(pd.DataFrame(overview_rows), use_container_width=True)
-
-        brief_progress.progress(1.0, text="财务简报已就绪。")
-
-    st.session_state["brief_df"] = pd.DataFrame(overview_rows)
-    st.session_state["metrics_list"] = valid_metrics
-    st.session_state["ai_reports"] = []
-
-    with ai_section:
-        st.subheader(f"2 AI 深度解读（{provider} · {model_name}）")
-        if not api_key or not api_key.strip():
-            st.info(
-                f"上方财务简报已生成。若需生成 AI 解读，请在左侧边栏填入 {provider} 的 API Key 后重新点击按钮。"
-            )
-        elif not valid_metrics:
-            st.warning("没有可用的股票财务快照，跳过 AI 分析。")
-        else:
-            ai_progress = st.progress(0, text="财务简报已出，开始后台逐只 AI 分析...")
-            reports = []
-
-            for idx, metrics in enumerate(valid_metrics):
-                ticker = metrics["股票代码"]
-                name = metrics.get("名称", ticker)
-                ai_progress.progress(
-                    idx / len(valid_metrics),
-                    text=f"正在 AI 分析 ({idx + 1}/{len(valid_metrics)})：{ticker} [{provider} / {model_name}]",
-                )
-                try:
-                    prompt = build_prompt(metrics)
-                    analysis_text = ask_ai_analysis(
-                        provider=provider,
-                        api_key=api_key,
-                        model_name=model_name,
-                        prompt=prompt,
-                        base_url=custom_base_url,
-                    )
-                    reports.append((ticker, name, analysis_text))
-                    with st.expander(f"{ticker} — {name}", expanded=True):
-                        st.markdown(analysis_text)
-                except Exception as e:
-                    st.warning(f"{ticker} AI 分析跳过：{e}")
-
-                if idx < len(valid_metrics) - 1:
-                    time.sleep(1.0)
-
-            ai_progress.progress(1.0, text="AI 批量分析完成。")
-            st.session_state["ai_reports"] = reports
-
-else:
-    if st.session_state.get("brief_df") is not None:
-        with brief_section:
-            st.subheader("1 客观财务简报与重要指标")
-            st.dataframe(st.session_state["brief_df"], use_container_width=True)
-
-    if st.session_state.get("ai_reports"):
-        with ai_section:
-            st.subheader(f"2 AI 深度解读（{provider} · {model_name}）")
-            for ticker, name, text in st.session_state["ai_reports"]:
-                with st.expander(f"{ticker} — {name}", expanded=True):
-                    st.markdown(text)
+        keyword =
