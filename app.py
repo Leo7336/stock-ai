@@ -14,7 +14,8 @@ st.set_page_config(
     layout="wide",
 )
 
-DEFAULT_TICKERS = "GOOGL, MSFT, NVDA, TSM, 0981.HK, 601985.SS, 9988.HK, ME8U.SI"
+# 在这里改成你自己的 Favorite 公司代码（逗号分隔，最多10只）
+MY_FAVORITE_TICKERS = "AMAT, MU, NVDA, TSM, STM, 0981.HK, ME8U.SI, 9988.HK"
 
 ALIAS_HINTS = {
     "micron": [("MU", "Micron Technology, Inc.", "NASDAQ", "EQUITY")],
@@ -27,10 +28,11 @@ ALIAS_HINTS = {
     "谷歌": [("GOOGL", "Alphabet Inc.", "NASDAQ", "EQUITY")],
     "微软": [("MSFT", "Microsoft Corporation", "NASDAQ", "EQUITY")],
     "意法": [("STM", "STMicroelectronics N.V.", "NYSE", "EQUITY")],
+    "应用材料": [("AMAT", "Applied Materials, Inc.", "NASDAQ", "EQUITY")],
 }
 
 if "tickers_input" not in st.session_state:
-    st.session_state["tickers_input"] = DEFAULT_TICKERS
+    st.session_state["tickers_input"] = MY_FAVORITE_TICKERS
 if "search_candidates" not in st.session_state:
     st.session_state["search_candidates"] = []
 if "search_status" not in st.session_state:
@@ -490,8 +492,18 @@ with st.expander("🔍 用关键字搜公司代码（支持中/英文公司名�
                 append_tickers_to_input(picked_symbols)
                 st.rerun()
 
+col_act1, col_act2, _ = st.columns([2, 2, 6])
+with col_act1:
+    if st.button("⭐ 载入我的 Favorite"):
+        st.session_state["tickers_input"] = MY_FAVORITE_TICKERS
+        st.rerun()
+with col_act2:
+    if st.button("🧹 清空输入框"):
+        st.session_state["tickers_input"] = ""
+        st.rerun()
+
 raw_tickers = st.text_area(
-    "输入股票代码（用逗号或换行分隔，最多10只）：",
+    "输入股票代码（用逗号或换行分隔，最多10只，可随时修改）：",
     key="tickers_input",
     height=90,
 )
