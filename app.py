@@ -214,7 +214,11 @@ def fetch_macro_traffic_light(fred_key: str = "") -> dict:
     for label, sym in symbols.items():
         try:
             hist = yf.Ticker(sym).history(period="1mo")
-            closes = pd.to_numeric(hist["Close"], errors="coerce").dropna() if not hist.empty else pd.Series(dtype=float)
+            closes = (
+                pd.to_numeric(hist["Close"], errors="coerce").dropna()
+                if not hist.empty
+                else pd.Series(dtype=float)
+            )
             if len(closes) >= 2:
                 last_v = float(closes.iloc[-1])
                 prev_5d = float(closes.iloc[max(0, len(closes) - 6)])
@@ -449,7 +453,9 @@ with st.sidebar:
         type="password",
         placeholder="留空则仅用 yfinance",
     )
-    cache_ttl_hours = st.slider("历史财报缓存时长（小时）", min_value=1, max_value=24, value=6)
+    cache_ttl_hours = st.slider(
+        "历史财报缓存时长（小时）", min_value=1, max_value=24, value=6
+    )
 
     st.divider()
     st.caption(
@@ -564,7 +570,7 @@ def search_companies_by_keyword(
 
 
 # ---------------------------------------------------------
-# 3. 股票代码解析、4季度+5年历史抓取、多源行情指标与排雷计算
+# 3. 股票代码解析、4季度+5年历史抓取（含5年PEG/ROE/负债率）、多源行情指标与排雷计算
 # ---------------------------------------------------------
 def parse_tickers(raw_text: str, max_count: int = 10) -> list[str]:
     parts = [t.strip().upper() for t in raw_text.replace("\n", ",").split(",")]
@@ -663,7 +669,12 @@ def _series_to_records(series: pd.Series, fmt: str) -> dict[str, float]:
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def _cached_statements(ticker: str, ttl_bucket: int) -> dict:
+def _cached_statements(
+    ticker: str,
+    ttl_bucket: int,
+    current_pe: float | None = None,
+    current_roe_pct: float | None = None,
+) -> dict:
     _ = ttl_bucket
     stock = yf.Ticker(ticker)
 
@@ -677,7 +688,9 @@ def _cached_statements(ticker: str, ttl_bucket: int) -> dict:
     rev_5y = _extract_series(inc_ann, ["Total Revenue", "Operating Revenue"], 5)
     ni_5y = _extract_series(inc_ann, ["Net Income", "Net Income Common Stockholders"], 5)
     ebit_5y = _extract_series(inc_ann, ["EBIT", "Operating Income"], 5)
-    ocf_5y = _extract_series(cf_ann, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 5)
+    ocf_5y = _extract_series(
+        cf_ann, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 5
+    )
     capex_5y = _extract_series(cf_ann, ["Capital Expenditure"], 5)
     fcf_5y = _extract_series(cf_ann, ["Free Cash Flow"], 5)
     if fcf_5y.empty and not ocf_5y.empty and not capex_5y.empty:
@@ -685,42 +698,84 @@ def _cached_statements(ticker: str, ttl_bucket: int) -> dict:
         if not aligned.empty:
             fcf_5y = aligned["ocf"] + aligned["capex"].abs() * -1.0
 
-    eq_5y = _extract_series(bs_ann, ["Stockholders Equity", "Total Equity Gross Minority Interest"], 5)
+    eq_5y = _extract_series(
+        bs_ann, ["Stockholders Equity", "Total Equity Gross Minority Interest"], 5
+    )
     debt_5y = _extract_series(bs_ann, ["Total Debt"], 5)
-    cash_5y = _extract_series(bs_ann, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"], 5)
+    assets_5y = _extract_series(bs_ann, ["Total Assets"], 5)
+    cash_5y = _extract_series(
+        bs_ann,
+        ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
+        5,
+    )
 
     roic_5y_dict: dict[str, float] = {}
+    roe_5y_dict: dict[str, float] = {}
+    debt_ratio_5y_dict: dict[str, float] = {}
+
     if not ebit_5y.empty and not eq_5y.empty:
-        common_idx = ebit_5y.index.intersection(eq_5y.index)
-        for dt in common_idx:
+        for dt in ebit_5y.index.intersection(eq_5y.index):
             ebit_v = float(ebit_5y.loc[dt])
             eq_v = float(eq_5y.loc[dt])
             debt_v = float(debt_5y.get(dt, 0.0) or 0.0) if not debt_5y.empty else 0.0
             cash_v = float(cash_5y.get(dt, 0.0) or 0.0) if not cash_5y.empty else 0.0
             ic = eq_v + debt_v - cash_v
             if ic > 0:
-                nopat = ebit_v * 0.79
-                roic_5y_dict[pd.to_datetime(dt).strftime("%Y")] = round(nopat / ic * 100.0, 2)
+                roic_5y_dict[pd.to_datetime(dt).strftime("%Y")] = round(
+                    (ebit_v * 0.79) / ic * 100.0, 2
+                )
+
+    if not ni_5y.empty and not eq_5y.empty:
+        for dt in ni_5y.index.intersection(eq_5y.index):
+            eq_v = float(eq_5y.loc[dt])
+            if eq_v != 0:
+                roe_5y_dict[pd.to_datetime(dt).strftime("%Y")] = round(
+                    float(ni_5y.loc[dt]) / abs(eq_v) * 100.0, 2
+                )
+
+    if not debt_5y.empty and not assets_5y.empty:
+        for dt in debt_5y.index.intersection(assets_5y.index):
+            assets_v = float(assets_5y.loc[dt])
+            if assets_v > 0:
+                debt_ratio_5y_dict[pd.to_datetime(dt).strftime("%Y")] = round(
+                    float(debt_5y.loc[dt]) / assets_v * 100.0, 2
+                )
 
     rev_4q = _extract_series(inc_qtr, ["Total Revenue", "Operating Revenue"], 4)
     ni_4q = _extract_series(inc_qtr, ["Net Income", "Net Income Common Stockholders"], 4)
-    ocf_4q = _extract_series(cf_qtr, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 4)
-    capex_4q = _extract_series(cf_qtr, ["Capital Expenditure"], 4)
     fcf_4q = _extract_series(cf_qtr, ["Free Cash Flow"], 4)
-    if fcf_4q.empty and not ocf_4q.empty and not capex_4q.empty:
-        aligned_q = pd.DataFrame({"ocf": ocf_4q, "capex": capex_4q}).dropna()
-        if not aligned_q.empty:
-            fcf_4q = aligned_q["ocf"] + aligned_q["capex"].abs() * -1.0
+    if fcf_4q.empty:
+        ocf_4q = _extract_series(
+            cf_qtr, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 4
+        )
+        capex_4q = _extract_series(cf_qtr, ["Capital Expenditure"], 4)
+        if not ocf_4q.empty and not capex_4q.empty:
+            aligned_q = pd.DataFrame({"ocf": ocf_4q, "capex": capex_4q}).dropna()
+            if not aligned_q.empty:
+                fcf_4q = aligned_q["ocf"] + aligned_q["capex"].abs() * -1.0
 
     rev_5y_cagr = _calc_cagr(rev_5y)
     ni_5y_cagr = _calc_cagr(ni_5y)
     fcf_5y_cagr = _calc_cagr(fcf_5y)
     rev_4q_trend = _calc_yoy_last(rev_4q)
 
-    fcf_4q_pos = int((fcf_4q > 0).sum()) if not fcf_4q.empty else 0
-    fcf_4q_total = len(fcf_4q)
-    fcf_5y_pos = int((fcf_5y > 0).sum()) if not fcf_5y.empty else 0
-    fcf_5y_total = len(fcf_5y)
+    ni_cagr_pct = round(ni_5y_cagr * 100.0, 2) if ni_5y_cagr is not None else None
+    peg_5y = (
+        round(float(current_pe) / float(ni_cagr_pct), 2)
+        if (
+            current_pe is not None
+            and current_pe > 0
+            and ni_cagr_pct is not None
+            and ni_cagr_pct > 0
+        )
+        else None
+    )
+
+    roe_vals = list(roe_5y_dict.values())
+    roe_5y_avg = round(float(np.mean(roe_vals)), 2) if roe_vals else current_roe_pct
+
+    debt_vals = list(debt_ratio_5y_dict.values())
+    debt_ratio_5y_avg = round(float(np.mean(debt_vals)), 2) if debt_vals else None
 
     roic_vals = list(roic_5y_dict.values())
     roic_5y_avg = round(float(np.mean(roic_vals)), 2) if roic_vals else None
@@ -732,11 +787,18 @@ def _cached_statements(ticker: str, ttl_bucket: int) -> dict:
 
     return {
         "5Y营收CAGR(%)": round(rev_5y_cagr * 100.0, 2) if rev_5y_cagr is not None else None,
-        "5Y净利CAGR(%)": round(ni_5y_cagr * 100.0, 2) if ni_5y_cagr is not None else None,
+        "5Y净利CAGR(%)": ni_cagr_pct,
+        "5Y_PEG(代理)": peg_5y,
+        "5Y_ROE均值(%)": roe_5y_avg,
+        "5Y资产负债率均值(%)": debt_ratio_5y_avg,
         "5Y_FCF_CAGR(%)": round(fcf_5y_cagr * 100.0, 2) if fcf_5y_cagr is not None else None,
         "近4季营收环比(%)": round(rev_4q_trend, 2) if rev_4q_trend is not None else None,
-        "近4季FCF正值": f"{fcf_4q_pos}/{fcf_4q_total}" if fcf_4q_total > 0 else "N/A",
-        "近5年FCF正值": f"{fcf_5y_pos}/{fcf_5y_total}" if fcf_5y_total > 0 else "N/A",
+        "近4季FCF正值": (
+            f"{int((fcf_4q > 0).sum())}/{len(fcf_4q)}" if not fcf_4q.empty else "N/A"
+        ),
+        "近5年FCF正值": (
+            f"{int((fcf_5y > 0).sum())}/{len(fcf_5y)}" if not fcf_5y.empty else "N/A"
+        ),
         "5Y_ROIC均值(%)": roic_5y_avg,
         "5Y_ROIC轨迹": roic_trend,
         "4Q_records": {
@@ -749,6 +811,8 @@ def _cached_statements(ticker: str, ttl_bucket: int) -> dict:
             "净利润": _series_to_records(ni_5y, "%Y"),
             "自由现金流": _series_to_records(fcf_5y, "%Y"),
             "近似ROIC(%)": roic_5y_dict,
+            "ROE(%)": roe_5y_dict,
+            "资产负债率(%)": debt_ratio_5y_dict,
         },
     }
 
@@ -826,14 +890,23 @@ def fetch_stock_metrics(
             (float(current_price) - float(high_52w)) / float(high_52w) * 100, 2
         )
 
+    current_roe_pct = round(float(roe) * 100, 2) if roe is not None else None
     ttl_seconds = max(1, int(ttl_hours)) * 3600
     ttl_bucket = int(time.time() // ttl_seconds)
     try:
-        hist_summary = _cached_statements(ticker, ttl_bucket)
+        hist_summary = _cached_statements(
+            ticker,
+            ttl_bucket,
+            current_pe=(float(pe_ttm) if pe_ttm is not None else None),
+            current_roe_pct=current_roe_pct,
+        )
     except Exception:
         hist_summary = {
             "5Y营收CAGR(%)": None,
             "5Y净利CAGR(%)": None,
+            "5Y_PEG(代理)": None,
+            "5Y_ROE均值(%)": current_roe_pct,
+            "5Y资产负债率均值(%)": None,
             "5Y_FCF_CAGR(%)": None,
             "近4季营收环比(%)": None,
             "近4季FCF正值": "N/A",
@@ -870,8 +943,11 @@ def fetch_stock_metrics(
         "52周最低": round(float(low_52w), 3) if low_52w is not None else None,
         "52周高点回撤(%)": drawdown_from_high_pct,
         "PE(TTM)": round(float(pe_ttm), 2) if pe_ttm is not None else None,
+        "5Y_PEG(代理)": hist_summary["5Y_PEG(代理)"],
         "PB": round(float(pb), 2) if pb is not None else None,
-        "ROE(%)": round(float(roe) * 100, 2) if roe is not None else None,
+        "ROE(%)": current_roe_pct,
+        "5Y_ROE均值(%)": hist_summary["5Y_ROE均值(%)"],
+        "5Y资产负债率均值(%)": hist_summary["5Y资产负债率均值(%)"],
         "5Y_ROIC均值(%)": hist_summary["5Y_ROIC均值(%)"],
         "5Y_ROIC轨迹": hist_summary["5Y_ROIC轨迹"],
         "5Y营收CAGR(%)": hist_summary["5Y营收CAGR(%)"],
@@ -912,9 +988,11 @@ def build_prompt(
             },
             ensure_ascii=False,
         )
-    macro_line = f"当前宏观灯号：{macro_light}（{macro_action}）\n" if macro_light else ""
+    macro_line = (
+        f"当前宏观灯号：{macro_light}（{macro_action}）\n" if macro_light else ""
+    )
     return f"""
-{macro_line}请基于以下股票客观快照与近4季度/近5年趋势，给出简洁、克制、偏重排雷与周期定位的分析（约200~300字，分三点：1. 估值与区间位置；2. 4Q/5Y现金流与ROIC质量；3. 结合宏观灯号的周期与跟踪要点）：
+{macro_line}请基于以下股票客观快照与近4季度/近5年趋势（含5Y代理PEG、5Y ROE、5Y资产负债率与ROIC），给出简洁、克制、偏重排雷与周期定位的分析（约200~300字，分三点：1. 估值与5Y PEG位置；2. 4Q/5Y现金流、ROE与负债质量；3. 结合宏观灯号的周期与跟踪要点）：
 
 快照：{metrics}
 历史明细：{trend_note}
@@ -986,38 +1064,77 @@ def ask_ai_analysis(
 def _render_history_section(history_details: dict) -> None:
     if not history_details:
         return
-    st.subheader("1.5 近 4 季度 & 近 5 年趋势明细")
+    st.subheader("1.5 近 4 季度 & 近 5 年趋势明细（含 5Y PEG / ROE / 负债率）")
     symbols = list(history_details.keys())
-    selected = st.selectbox("选择股票查看 4Q / 5Y 历史序列", options=symbols, key="hist_symbol_sel")
-    if not selected:
-        return
-    d = history_details[selected]
-    tab_4q, tab_5y = st.tabs(["近 4 个季度", "近 5 年年度"])
 
-    with tab_4q:
-        rec_4q = d.get("4Q_records") or {}
-        if rec_4q:
-            df_4q = pd.DataFrame(rec_4q).sort_index()
-            st.dataframe(df_4q, use_container_width=True)
-            numeric_cols = [c for c in ["营收", "净利润", "自由现金流"] if c in df_4q.columns]
-            if numeric_cols:
-                st.bar_chart(df_4q[numeric_cols])
-        else:
-            st.info("该标的暂无可用季度财报序列（常见于部分 REITs/ETF 或特定市场）。")
+    col_sel, col_cmp = st.columns([2, 3])
+    with col_sel:
+        selected = st.selectbox(
+            "单只查看（4Q / 5Y 完整序列）",
+            options=symbols,
+            key="hist_symbol_sel",
+        )
+    with col_cmp:
+        compare_syms = st.multiselect(
+            "多只并排对比（5Y ROE% / 资产负债率% / 近似ROIC%）",
+            options=symbols,
+            default=symbols[: min(3, len(symbols))],
+            key="hist_compare_sel",
+        )
 
-    with tab_5y:
-        rec_5y = d.get("5Y_records") or {}
-        if rec_5y:
-            df_5y = pd.DataFrame(rec_5y).sort_index()
-            st.dataframe(df_5y, use_container_width=True)
-            cf_cols = [c for c in ["营收", "净利润", "自由现金流"] if c in df_5y.columns]
-            if cf_cols:
-                st.line_chart(df_5y[cf_cols])
-            if "近似ROIC(%)" in df_5y.columns:
-                st.caption("近似 ROIC（基于 EBIT×0.79 / (权益+总债-现金)，仅作横向趋势对照）")
-                st.line_chart(df_5y[["近似ROIC(%)"]])
-        else:
-            st.info("该标的暂无可用年度财报序列。")
+    if selected:
+        d = history_details[selected]
+        tab_4q, tab_5y = st.tabs(["近 4 个季度", "近 5 年年度"])
+
+        with tab_4q:
+            rec_4q = d.get("4Q_records") or {}
+            if rec_4q:
+                df_4q = pd.DataFrame(rec_4q).sort_index()
+                st.dataframe(df_4q, use_container_width=True)
+                numeric_cols = [
+                    c for c in ["营收", "净利润", "自由现金流"] if c in df_4q.columns
+                ]
+                if numeric_cols:
+                    st.bar_chart(df_4q[numeric_cols])
+            else:
+                st.info("该标的暂无可用季度财报序列（常见于部分 REITs/ETF 或特定市场）。")
+
+        with tab_5y:
+            rec_5y = d.get("5Y_records") or {}
+            if rec_5y:
+                df_5y = pd.DataFrame(rec_5y).sort_index()
+                st.dataframe(df_5y, use_container_width=True)
+                cf_cols = [
+                    c for c in ["营收", "净利润", "自由现金流"] if c in df_5y.columns
+                ]
+                if cf_cols:
+                    st.line_chart(df_5y[cf_cols])
+                ratio_cols = [
+                    c
+                    for c in ["近似ROIC(%)", "ROE(%)", "资产负债率(%)"]
+                    if c in df_5y.columns
+                ]
+                if ratio_cols:
+                    st.caption(
+                        "5Y 质量比率：近似ROIC = EBIT×0.79/(权益+总债-现金)；"
+                        "ROE = 净利/|权益|；资产负债率 = 总负债/总资产"
+                    )
+                    st.line_chart(df_5y[ratio_cols])
+            else:
+                st.info("该标的暂无可用年度财报序列。")
+
+    if len(compare_syms) >= 2:
+        st.markdown("**多只并排对比（5Y 年度比率）**")
+        for metric_key in ["ROE(%)", "资产负债率(%)", "近似ROIC(%)"]:
+            merged = {}
+            for sym in compare_syms:
+                series_map = ((history_details.get(sym) or {}).get("5Y_records") or {}).get(metric_key) or {}
+                if series_map:
+                    merged[sym] = series_map
+            if merged:
+                df_cmp = pd.DataFrame(merged).sort_index()
+                st.caption(f"{metric_key} 横向对比")
+                st.line_chart(df_cmp)
 
 
 # ---------------------------------------------------------
