@@ -4,6 +4,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
@@ -24,10 +25,22 @@ DEFAULT_FAVORITES = {
 ALIAS_HINTS = {
     "micron": [("MU", "Micron Technology, Inc.", "NASDAQ", "EQUITY")],
     "美光": [("MU", "Micron Technology, Inc.", "NASDAQ", "EQUITY")],
-    "腾讯": [("0700.HK", "Tencent Holdings Ltd.", "Hong Kong", "EQUITY"), ("TCEHY", "Tencent Holdings Ltd.", "OTC", "EQUITY")],
-    "阿里": [("9988.HK", "Alibaba Group Holding Ltd.", "Hong Kong", "EQUITY"), ("BABA", "Alibaba Group Holding Ltd.", "NYSE", "EQUITY")],
-    "中芯": [("0981.HK", "SMIC", "Hong Kong", "EQUITY"), ("688981.SS", "SMIC", "Shanghai", "EQUITY")],
-    "台积电": [("TSM", "Taiwan Semiconductor Manufacturing", "NYSE", "EQUITY"), ("2330.TW", "TSMC", "Taiwan", "EQUITY")],
+    "腾讯": [
+        ("0700.HK", "Tencent Holdings Ltd.", "Hong Kong", "EQUITY"),
+        ("TCEHY", "Tencent Holdings Ltd.", "OTC", "EQUITY"),
+    ],
+    "阿里": [
+        ("9988.HK", "Alibaba Group Holding Ltd.", "Hong Kong", "EQUITY"),
+        ("BABA", "Alibaba Group Holding Ltd.", "NYSE", "EQUITY"),
+    ],
+    "中芯": [
+        ("0981.HK", "SMIC", "Hong Kong", "EQUITY"),
+        ("688981.SS", "SMIC", "Shanghai", "EQUITY"),
+    ],
+    "台积电": [
+        ("TSM", "Taiwan Semiconductor Manufacturing", "NYSE", "EQUITY"),
+        ("2330.TW", "TSMC", "Taiwan", "EQUITY"),
+    ],
     "英伟达": [("NVDA", "NVIDIA Corporation", "NASDAQ", "EQUITY")],
     "谷歌": [("GOOGL", "Alphabet Inc.", "NASDAQ", "EQUITY")],
     "微软": [("MSFT", "Microsoft Corporation", "NASDAQ", "EQUITY")],
@@ -43,11 +56,17 @@ def _gh_config() -> tuple[str, str, str, str]:
     token = str(st.secrets.get("GITHUB_TOKEN", "") or "").strip()
     repo = str(st.secrets.get("GITHUB_REPO", "Leo7336/stock-ai") or "").strip()
     branch = str(st.secrets.get("GITHUB_BRANCH", "main") or "main").strip()
-    path = str(st.secrets.get("FAVORITES_PATH", "favorites.json") or "favorites.json").strip().lstrip("/")
+    path = (
+        str(st.secrets.get("FAVORITES_PATH", "favorites.json") or "favorites.json")
+        .strip()
+        .lstrip("/")
+    )
     return token, repo, branch, path
 
 
-def _gh_request(method: str, url: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
+def _gh_request(
+    method: str, url: str, token: str, payload: dict | None = None
+) -> tuple[int, dict]:
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
@@ -76,29 +95,59 @@ def _gh_request(method: str, url: str, token: str, payload: dict | None = None) 
 def load_favorites_from_github() -> tuple[dict[str, str], str | None, str]:
     token, repo, branch, path = _gh_config()
     if not token or not repo:
-        return dict(DEFAULT_FAVORITES), None, "未配置 GITHUB_TOKEN，当前仅在本次会话中修改（刷新会重置）。"
+        return (
+            dict(DEFAULT_FAVORITES),
+            None,
+            "未配置 GITHUB_TOKEN，当前仅在本次会话中修改（刷新会重置）。",
+        )
 
-    url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(branch)}"
+    url = (
+        f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(path)}"
+        f"?ref={urllib.parse.quote(branch)}"
+    )
     status, data = _gh_request("GET", url, token)
     if status == 200 and "content" in data:
         raw_json = base64.b64decode(data["content"]).decode("utf-8")
         parsed = json.loads(raw_json)
         if isinstance(parsed, dict) and parsed:
-            cleaned = {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip()}
-            return cleaned or dict(DEFAULT_FAVORITES), data.get("sha"), f"已从 GitHub ({path}) 读取自选分组。"
+            cleaned = {
+                str(k).strip(): str(v).strip()
+                for k, v in parsed.items()
+                if str(k).strip()
+            }
+            return (
+                cleaned or dict(DEFAULT_FAVORITES),
+                data.get("sha"),
+                f"已从 GitHub ({path}) 读取自选分组。",
+            )
     if status == 404:
-        return dict(DEFAULT_FAVORITES), None, f"仓库中尚无 {path}，保存时将自动创建。"
-    return dict(DEFAULT_FAVORITES), None, f"读取 {path} 失败（HTTP {status}），暂用默认分组。"
+        return (
+            dict(DEFAULT_FAVORITES),
+            None,
+            f"仓库中尚无 {path}，保存时将自动创建。",
+        )
+    return (
+        dict(DEFAULT_FAVORITES),
+        None,
+        f"读取 {path} 失败（HTTP {status}），暂用默认分组。",
+    )
 
 
-def save_favorites_to_github(fav_dict: dict[str, str], sha: str | None) -> tuple[bool, str, str | None]:
+def save_favorites_to_github(
+    fav_dict: dict[str, str], sha: str | None
+) -> tuple[bool, str, str | None]:
     token, repo, branch, path = _gh_config()
     if not token or not repo:
-        return False, "未配置 GITHUB_TOKEN，无法写入仓库；已更新当前页面会话。", sha
+        return (
+            False,
+            "未配置 GITHUB_TOKEN，无法写入仓库；已更新当前页面会话。",
+            sha,
+        )
 
     url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(path)}"
-    # 先查最新 sha，避免外部改动导致冲突
-    get_status, get_data = _gh_request("GET", f"{url}?ref={urllib.parse.quote(branch)}", token)
+    get_status, get_data = _gh_request(
+        "GET", f"{url}?ref={urllib.parse.quote(branch)}", token
+    )
     latest_sha = get_data.get("sha") if get_status == 200 else sha
 
     encoded = base64.b64encode(
@@ -122,6 +171,133 @@ def save_favorites_to_github(fav_dict: dict[str, str], sha: str | None) -> tuple
     return False, f"保存失败：{err_msg}", latest_sha
 
 
+# ---------------------------------------------------------
+# 0.5 宏观红黄绿灯监控（VIX / MOVE / BIZD / HYG / USDJPY + 可选 FRED）
+# ---------------------------------------------------------
+@st.cache_data(ttl=900, show_spinner=False)
+def _fetch_fred_latest(series_id: str, api_key: str) -> float | None:
+    if not api_key:
+        return None
+    params = urllib.parse.urlencode(
+        {
+            "series_id": series_id,
+            "api_key": api_key,
+            "file_type": "json",
+            "sort_order": "desc",
+            "limit": 5,
+        }
+    )
+    url = f"https://api.stlouisfed.org/fred/series/observations?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "streamlit-stock-ai"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    for obs in data.get("observations") or []:
+        val = obs.get("value")
+        if val not in (None, "", "."):
+            try:
+                return float(val)
+            except Exception:
+                continue
+    return None
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_macro_traffic_light(fred_key: str = "") -> dict:
+    symbols = {
+        "VIX": "^VIX",
+        "MOVE": "^MOVE",
+        "BIZD": "BIZD",
+        "HYG": "HYG",
+        "USDJPY": "USDJPY=X",
+    }
+    snapshots: dict[str, dict] = {}
+    for label, sym in symbols.items():
+        try:
+            hist = yf.Ticker(sym).history(period="1mo")
+            closes = pd.to_numeric(hist["Close"], errors="coerce").dropna() if not hist.empty else pd.Series(dtype=float)
+            if len(closes) >= 2:
+                last_v = float(closes.iloc[-1])
+                prev_5d = float(closes.iloc[max(0, len(closes) - 6)])
+                chg_5d = (last_v - prev_5d) / prev_5d * 100.0 if prev_5d else 0.0
+                snapshots[label] = {"val": round(last_v, 2), "chg_5d": round(chg_5d, 2)}
+            elif len(closes) == 1:
+                snapshots[label] = {"val": round(float(closes.iloc[-1]), 2), "chg_5d": 0.0}
+            else:
+                snapshots[label] = {"val": None, "chg_5d": None}
+        except Exception:
+            snapshots[label] = {"val": None, "chg_5d": None}
+
+    ccc_spread_bps = None
+    bb_spread_bps = None
+    if fred_key:
+        try:
+            ccc = _fetch_fred_latest("BAMLH0A3HYC", fred_key)
+            bb = _fetch_fred_latest("BAMLH0A1HYBB", fred_key)
+            if ccc is not None and bb is not None:
+                ccc_spread_bps = round((ccc - bb) * 100.0, 0)
+                bb_spread_bps = round(bb * 100.0, 0)
+        except Exception:
+            pass
+
+    red_reasons = []
+    yellow_reasons = []
+
+    vix_v = snapshots["VIX"]["val"]
+    move_v = snapshots["MOVE"]["val"]
+    bizd_chg = snapshots["BIZD"]["chg_5d"]
+    hyg_chg = snapshots["HYG"]["chg_5d"]
+    usdjpy_chg = snapshots["USDJPY"]["chg_5d"]
+
+    if vix_v is not None:
+        if vix_v >= 30:
+            red_reasons.append(f"VIX {vix_v} ≥ 30")
+        elif vix_v >= 22:
+            yellow_reasons.append(f"VIX {vix_v} ≥ 22")
+
+    if move_v is not None:
+        if move_v >= 130:
+            red_reasons.append(f"MOVE {move_v} ≥ 130")
+        elif move_v >= 115:
+            yellow_reasons.append(f"MOVE {move_v} ≥ 115")
+
+    if bizd_chg is not None and bizd_chg <= -6.0:
+        yellow_reasons.append(f"BIZD 5日跌 {bizd_chg}%")
+    if hyg_chg is not None and hyg_chg <= -3.5:
+        red_reasons.append(f"HYG 5日跌 {hyg_chg}%")
+    elif hyg_chg is not None and hyg_chg <= -1.8:
+        yellow_reasons.append(f"HYG 5日跌 {hyg_chg}%")
+
+    if usdjpy_chg is not None and usdjpy_chg <= -4.0:
+        red_reasons.append(f"日元5日急升({usdjpy_chg}%)")
+    elif usdjpy_chg is not None and usdjpy_chg <= -2.0:
+        yellow_reasons.append(f"USDJPY 5日跌 {usdjpy_chg}%")
+
+    if ccc_spread_bps is not None:
+        if ccc_spread_bps >= 1350:
+            red_reasons.append(f"CCC-BB {ccc_spread_bps:.0f}bps")
+        elif ccc_spread_bps >= 1150:
+            yellow_reasons.append(f"CCC-BB {ccc_spread_bps:.0f}bps")
+
+    if red_reasons:
+        light = "🔴 红灯（系统性防守）"
+        action = "优先降杠杆/减周期，保流动性"
+    elif yellow_reasons:
+        light = "🟡 黄灯（提高警惕）"
+        action = "不追高、留现金、收紧安全边际"
+    else:
+        light = "🟢 绿灯（正常运作）"
+        action = "按纪律分批接货与跟踪"
+
+    return {
+        "light": light,
+        "action": action,
+        "snapshots": snapshots,
+        "ccc_spread_bps": ccc_spread_bps,
+        "bb_spread_bps": bb_spread_bps,
+        "reasons": red_reasons or yellow_reasons or ["主要指标处于常规区间"],
+    }
+
+
 if "favorites" not in st.session_state:
     loaded_fav, loaded_sha, fav_msg = load_favorites_from_github()
     st.session_state["favorites"] = loaded_fav
@@ -129,10 +305,15 @@ if "favorites" not in st.session_state:
     st.session_state["favorites_status"] = fav_msg
 
 first_group_name = next(iter(st.session_state["favorites"].keys()))
-if "active_fav_group" not in st.session_state or st.session_state["active_fav_group"] not in st.session_state["favorites"]:
+if (
+    "active_fav_group" not in st.session_state
+    or st.session_state["active_fav_group"] not in st.session_state["favorites"]
+):
     st.session_state["active_fav_group"] = first_group_name
 if "tickers_input" not in st.session_state:
-    st.session_state["tickers_input"] = st.session_state["favorites"][st.session_state["active_fav_group"]]
+    st.session_state["tickers_input"] = st.session_state["favorites"][
+        st.session_state["active_fav_group"]
+    ]
 if "search_candidates" not in st.session_state:
     st.session_state["search_candidates"] = []
 if "search_status" not in st.session_state:
@@ -141,14 +322,45 @@ if "brief_df" not in st.session_state:
     st.session_state["brief_df"] = None
 if "metrics_list" not in st.session_state:
     st.session_state["metrics_list"] = []
+if "history_details" not in st.session_state:
+    st.session_state["history_details"] = {}
 if "ai_reports" not in st.session_state:
     st.session_state["ai_reports"] = []
 
 
 # ---------------------------------------------------------
-# 1. 侧边栏：多服务商与多模型配置（含自定义 OpenAI 兼容接口）
+# 1. 侧边栏：红黄绿灯宏观监控 + 多服务商与多模型配置
 # ---------------------------------------------------------
 with st.sidebar:
+    st.subheader("🚦 宏观红黄绿灯监控")
+    fred_key = str(st.secrets.get("FRED_API_KEY", "") or "").strip()
+    col_m_ref, _ = st.columns([2, 3])
+    with col_m_ref:
+        if st.button("刷新灯号", use_container_width=True):
+            fetch_macro_traffic_light.clear()
+
+    macro_state = fetch_macro_traffic_light(fred_key=fred_key)
+    st.markdown(f"**{macro_state['light']}**")
+    st.caption(f"动作：{macro_state['action']}｜依据：{'；'.join(macro_state['reasons'])}")
+
+    snap = macro_state["snapshots"]
+    m_rows = []
+    for k in ["VIX", "MOVE", "BIZD", "HYG", "USDJPY"]:
+        item = snap.get(k) or {}
+        m_rows.append({
+            "指标": k,
+            "最新": item.get("val"),
+            "5日(%)": item.get("chg_5d"),
+        })
+    if macro_state["ccc_spread_bps"] is not None:
+        m_rows.append({
+            "指标": "CCC-BB(bps)",
+            "最新": macro_state["ccc_spread_bps"],
+            "5日(%)": None,
+        })
+    st.dataframe(pd.DataFrame(m_rows), use_container_width=True, hide_index=True)
+
+    st.divider()
     st.header("AI 模型与 API 配置")
 
     provider = st.selectbox(
@@ -223,10 +435,10 @@ with st.sidebar:
             "输入模型名称（Model ID）",
             placeholder="例如：llama-3.3-70b-versatile 或免费模型 ID",
         )
-        st.caption("支持任何遵循 OpenAI `/v1/chat/completions` 规范的接口（含免费额度平台）。")
+        st.caption("支持任何遵循 OpenAI `/v1/chat/completions` 规范的接口。")
 
     st.divider()
-    st.subheader("可选：备选行情 API")
+    st.subheader("可选：备选行情与缓存设置")
     data_source_mode = st.selectbox(
         "行情抓取策略",
         options=["yfinance 优先 + Finnhub 补缺", "仅用 yfinance"],
@@ -237,6 +449,7 @@ with st.sidebar:
         type="password",
         placeholder="留空则仅用 yfinance",
     )
+    cache_ttl_hours = st.slider("历史财报缓存时长（小时）", min_value=1, max_value=24, value=6)
 
     st.divider()
     st.caption(
@@ -246,7 +459,7 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------
-# 2. 关键字搜公司代码（yf.Search + HTTP 备选 + 别名兜底）
+# 2. 关键字搜公司代码
 # ---------------------------------------------------------
 def _http_yahoo_search(kw: str, max_results: int = 8) -> list[dict]:
     url = (
@@ -277,7 +490,9 @@ def _http_yahoo_search(kw: str, max_results: int = 8) -> list[dict]:
     return items
 
 
-def search_companies_by_keyword(keyword: str, max_results: int = 8) -> tuple[list[dict], str]:
+def search_companies_by_keyword(
+    keyword: str, max_results: int = 8
+) -> tuple[list[dict], str]:
     kw = (keyword or "").strip()
     if not kw:
         return [], "请输入关键字。"
@@ -349,7 +564,7 @@ def search_companies_by_keyword(keyword: str, max_results: int = 8) -> tuple[lis
 
 
 # ---------------------------------------------------------
-# 3. 股票代码解析、多源行情指标与排雷计算
+# 3. 股票代码解析、4季度+5年历史抓取、多源行情指标与排雷计算
 # ---------------------------------------------------------
 def parse_tickers(raw_text: str, max_count: int = 10) -> list[str]:
     parts = [t.strip().upper() for t in raw_text.replace("\n", ",").split(",")]
@@ -361,12 +576,181 @@ def parse_tickers(raw_text: str, max_count: int = 10) -> list[str]:
 
 
 def append_tickers_to_input(new_symbols: list[str]) -> None:
-    current_list = parse_tickers(st.session_state.get("tickers_input", ""), max_count=20)
+    current_list = parse_tickers(
+        st.session_state.get("tickers_input", ""), max_count=20
+    )
     for sym in new_symbols:
         s = sym.strip().upper()
         if s and s not in current_list:
             current_list.append(s)
     st.session_state["tickers_input"] = ", ".join(current_list[:10])
+
+
+def _safe_df_attr(stock: yf.Ticker, attr_names: list[str]) -> pd.DataFrame:
+    for name in attr_names:
+        try:
+            df = getattr(stock, name, None)
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                return df
+        except Exception:
+            continue
+    return pd.DataFrame()
+
+
+def _extract_series(df: pd.DataFrame, candidates: list[str], limit: int) -> pd.Series:
+    if df is None or df.empty:
+        return pd.Series(dtype=float)
+    row = None
+    for cand in candidates:
+        if cand in df.index:
+            row = df.loc[cand]
+            break
+    if row is None:
+        lower_map = {str(idx).strip().lower(): idx for idx in df.index}
+        for cand in candidates:
+            key = cand.strip().lower()
+            if key in lower_map:
+                row = df.loc[lower_map[key]]
+                break
+    if row is None:
+        return pd.Series(dtype=float)
+
+    s = pd.to_numeric(row, errors="coerce").dropna()
+    if s.empty:
+        return pd.Series(dtype=float)
+    try:
+        s.index = pd.to_datetime(s.index)
+    except Exception:
+        pass
+    s = s.sort_index()
+    return s.tail(limit)
+
+
+def _calc_cagr(series: pd.Series) -> float | None:
+    clean = pd.to_numeric(series, errors="coerce").dropna()
+    if len(clean) < 2:
+        return None
+    start_val = float(clean.iloc[0])
+    end_val = float(clean.iloc[-1])
+    periods = len(clean) - 1
+    if start_val <= 0 or end_val <= 0 or periods <= 0:
+        return None
+    return (end_val / start_val) ** (1.0 / periods) - 1.0
+
+
+def _calc_yoy_last(series: pd.Series) -> float | None:
+    clean = pd.to_numeric(series, errors="coerce").dropna()
+    if len(clean) < 2:
+        return None
+    prev_val = float(clean.iloc[-2])
+    curr_val = float(clean.iloc[-1])
+    if prev_val == 0:
+        return None
+    return (curr_val - prev_val) / abs(prev_val) * 100.0
+
+
+def _series_to_records(series: pd.Series, fmt: str) -> dict[str, float]:
+    if series is None or series.empty:
+        return {}
+    out = {}
+    for k, v in series.items():
+        try:
+            label = pd.to_datetime(k).strftime(fmt)
+        except Exception:
+            label = str(k)
+        out[label] = float(v)
+    return out
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def _cached_statements(ticker: str, ttl_bucket: int) -> dict:
+    _ = ttl_bucket
+    stock = yf.Ticker(ticker)
+
+    inc_ann = _safe_df_attr(stock, ["income_stmt", "financials"])
+    cf_ann = _safe_df_attr(stock, ["cashflow", "cash_flow"])
+    bs_ann = _safe_df_attr(stock, ["balance_sheet", "balance_sheet_stmt"])
+
+    inc_qtr = _safe_df_attr(stock, ["quarterly_income_stmt", "quarterly_financials"])
+    cf_qtr = _safe_df_attr(stock, ["quarterly_cashflow", "quarterly_cash_flow"])
+
+    rev_5y = _extract_series(inc_ann, ["Total Revenue", "Operating Revenue"], 5)
+    ni_5y = _extract_series(inc_ann, ["Net Income", "Net Income Common Stockholders"], 5)
+    ebit_5y = _extract_series(inc_ann, ["EBIT", "Operating Income"], 5)
+    ocf_5y = _extract_series(cf_ann, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 5)
+    capex_5y = _extract_series(cf_ann, ["Capital Expenditure"], 5)
+    fcf_5y = _extract_series(cf_ann, ["Free Cash Flow"], 5)
+    if fcf_5y.empty and not ocf_5y.empty and not capex_5y.empty:
+        aligned = pd.DataFrame({"ocf": ocf_5y, "capex": capex_5y}).dropna()
+        if not aligned.empty:
+            fcf_5y = aligned["ocf"] + aligned["capex"].abs() * -1.0
+
+    eq_5y = _extract_series(bs_ann, ["Stockholders Equity", "Total Equity Gross Minority Interest"], 5)
+    debt_5y = _extract_series(bs_ann, ["Total Debt"], 5)
+    cash_5y = _extract_series(bs_ann, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"], 5)
+
+    roic_5y_dict: dict[str, float] = {}
+    if not ebit_5y.empty and not eq_5y.empty:
+        common_idx = ebit_5y.index.intersection(eq_5y.index)
+        for dt in common_idx:
+            ebit_v = float(ebit_5y.loc[dt])
+            eq_v = float(eq_5y.loc[dt])
+            debt_v = float(debt_5y.get(dt, 0.0) or 0.0) if not debt_5y.empty else 0.0
+            cash_v = float(cash_5y.get(dt, 0.0) or 0.0) if not cash_5y.empty else 0.0
+            ic = eq_v + debt_v - cash_v
+            if ic > 0:
+                nopat = ebit_v * 0.79
+                roic_5y_dict[pd.to_datetime(dt).strftime("%Y")] = round(nopat / ic * 100.0, 2)
+
+    rev_4q = _extract_series(inc_qtr, ["Total Revenue", "Operating Revenue"], 4)
+    ni_4q = _extract_series(inc_qtr, ["Net Income", "Net Income Common Stockholders"], 4)
+    ocf_4q = _extract_series(cf_qtr, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 4)
+    capex_4q = _extract_series(cf_qtr, ["Capital Expenditure"], 4)
+    fcf_4q = _extract_series(cf_qtr, ["Free Cash Flow"], 4)
+    if fcf_4q.empty and not ocf_4q.empty and not capex_4q.empty:
+        aligned_q = pd.DataFrame({"ocf": ocf_4q, "capex": capex_4q}).dropna()
+        if not aligned_q.empty:
+            fcf_4q = aligned_q["ocf"] + aligned_q["capex"].abs() * -1.0
+
+    rev_5y_cagr = _calc_cagr(rev_5y)
+    ni_5y_cagr = _calc_cagr(ni_5y)
+    fcf_5y_cagr = _calc_cagr(fcf_5y)
+    rev_4q_trend = _calc_yoy_last(rev_4q)
+
+    fcf_4q_pos = int((fcf_4q > 0).sum()) if not fcf_4q.empty else 0
+    fcf_4q_total = len(fcf_4q)
+    fcf_5y_pos = int((fcf_5y > 0).sum()) if not fcf_5y.empty else 0
+    fcf_5y_total = len(fcf_5y)
+
+    roic_vals = list(roic_5y_dict.values())
+    roic_5y_avg = round(float(np.mean(roic_vals)), 2) if roic_vals else None
+    roic_trend = (
+        f"{roic_vals[0]:.1f}%→{roic_vals[-1]:.1f}%"
+        if len(roic_vals) >= 2
+        else (f"{roic_vals[0]:.1f}%" if len(roic_vals) == 1 else "N/A")
+    )
+
+    return {
+        "5Y营收CAGR(%)": round(rev_5y_cagr * 100.0, 2) if rev_5y_cagr is not None else None,
+        "5Y净利CAGR(%)": round(ni_5y_cagr * 100.0, 2) if ni_5y_cagr is not None else None,
+        "5Y_FCF_CAGR(%)": round(fcf_5y_cagr * 100.0, 2) if fcf_5y_cagr is not None else None,
+        "近4季营收环比(%)": round(rev_4q_trend, 2) if rev_4q_trend is not None else None,
+        "近4季FCF正值": f"{fcf_4q_pos}/{fcf_4q_total}" if fcf_4q_total > 0 else "N/A",
+        "近5年FCF正值": f"{fcf_5y_pos}/{fcf_5y_total}" if fcf_5y_total > 0 else "N/A",
+        "5Y_ROIC均值(%)": roic_5y_avg,
+        "5Y_ROIC轨迹": roic_trend,
+        "4Q_records": {
+            "营收": _series_to_records(rev_4q, "%Y-%m-%d"),
+            "净利润": _series_to_records(ni_4q, "%Y-%m-%d"),
+            "自由现金流": _series_to_records(fcf_4q, "%Y-%m-%d"),
+        },
+        "5Y_records": {
+            "营收": _series_to_records(rev_5y, "%Y"),
+            "净利润": _series_to_records(ni_5y, "%Y"),
+            "自由现金流": _series_to_records(fcf_5y, "%Y"),
+            "近似ROIC(%)": roic_5y_dict,
+        },
+    }
 
 
 def _fetch_finnhub_quote(ticker: str, token: str) -> dict:
@@ -389,7 +773,12 @@ def _fetch_finnhub_quote(ticker: str, token: str) -> dict:
     }
 
 
-def fetch_stock_metrics(ticker: str, use_finnhub: bool = False, finnhub_token: str = "") -> dict:
+def fetch_stock_metrics(
+    ticker: str,
+    use_finnhub: bool = False,
+    finnhub_token: str = "",
+    ttl_hours: int = 6,
+) -> tuple[dict, dict]:
     stock = yf.Ticker(ticker)
     info = stock.info or {}
     hist = stock.history(period="1y")
@@ -415,7 +804,9 @@ def fetch_stock_metrics(ticker: str, use_finnhub: bool = False, finnhub_token: s
             low_52w = float(hist["Low"].min())
 
     source_tag = "yfinance"
-    if use_finnhub and finnhub_token and (current_price is None or high_52w is None or low_52w is None):
+    if use_finnhub and finnhub_token and (
+        current_price is None or high_52w is None or low_52w is None
+    ):
         try:
             fh = _fetch_finnhub_quote(ticker, finnhub_token)
             if fh:
@@ -435,6 +826,24 @@ def fetch_stock_metrics(ticker: str, use_finnhub: bool = False, finnhub_token: s
             (float(current_price) - float(high_52w)) / float(high_52w) * 100, 2
         )
 
+    ttl_seconds = max(1, int(ttl_hours)) * 3600
+    ttl_bucket = int(time.time() // ttl_seconds)
+    try:
+        hist_summary = _cached_statements(ticker, ttl_bucket)
+    except Exception:
+        hist_summary = {
+            "5Y营收CAGR(%)": None,
+            "5Y净利CAGR(%)": None,
+            "5Y_FCF_CAGR(%)": None,
+            "近4季营收环比(%)": None,
+            "近4季FCF正值": "N/A",
+            "近5年FCF正值": "N/A",
+            "5Y_ROIC均值(%)": None,
+            "5Y_ROIC轨迹": "N/A",
+            "4Q_records": {},
+            "5Y_records": {},
+        }
+
     red_flags = []
     if pe_ttm is not None and pe_ttm < 0:
         red_flags.append("TTM PE为负(亏损)")
@@ -444,8 +853,15 @@ def fetch_stock_metrics(ticker: str, use_finnhub: bool = False, finnhub_token: s
         red_flags.append("自由现金流为负")
     if roe is not None and roe < 0:
         red_flags.append("ROE为负")
+    if hist_summary["近4季FCF正值"].startswith("0/"):
+        red_flags.append("近4季FCF全负")
+    if (
+        hist_summary["5Y营收CAGR(%)"] is not None
+        and hist_summary["5Y营收CAGR(%)"] < 0
+    ):
+        red_flags.append("5Y营收萎缩")
 
-    return {
+    row = {
         "股票代码": ticker,
         "名称": info.get("shortName") or info.get("longName") or ticker,
         "币种": currency,
@@ -456,24 +872,57 @@ def fetch_stock_metrics(ticker: str, use_finnhub: bool = False, finnhub_token: s
         "PE(TTM)": round(float(pe_ttm), 2) if pe_ttm is not None else None,
         "PB": round(float(pb), 2) if pb is not None else None,
         "ROE(%)": round(float(roe) * 100, 2) if roe is not None else None,
-        "负债权益比": round(float(debt_to_equity), 1) if debt_to_equity is not None else None,
+        "5Y_ROIC均值(%)": hist_summary["5Y_ROIC均值(%)"],
+        "5Y_ROIC轨迹": hist_summary["5Y_ROIC轨迹"],
+        "5Y营收CAGR(%)": hist_summary["5Y营收CAGR(%)"],
+        "5Y净利CAGR(%)": hist_summary["5Y净利CAGR(%)"],
+        "近4季营收环比(%)": hist_summary["近4季营收环比(%)"],
+        "近4季FCF正值": hist_summary["近4季FCF正值"],
+        "近5年FCF正值": hist_summary["近5年FCF正值"],
+        "负债权益比": (
+            round(float(debt_to_equity), 1) if debt_to_equity is not None else None
+        ),
         "自由现金流": free_cashflow,
         "市值": market_cap,
         "数据源": source_tag,
         "硬规则排雷": "；".join(red_flags) if red_flags else "无明显硬规则红灯",
     }
 
+    detail = {
+        "名称": row["名称"],
+        "币种": currency,
+        "4Q_records": hist_summary["4Q_records"],
+        "5Y_records": hist_summary["5Y_records"],
+    }
+    return row, detail
 
-def build_prompt(metrics: dict) -> str:
+
+def build_prompt(
+    metrics: dict,
+    detail: dict | None = None,
+    macro_light: str = "",
+    macro_action: str = "",
+) -> str:
+    trend_note = ""
+    if detail:
+        trend_note = json.dumps(
+            {
+                "4Q_records": detail.get("4Q_records", {}),
+                "5Y_records": detail.get("5Y_records", {}),
+            },
+            ensure_ascii=False,
+        )
+    macro_line = f"当前宏观灯号：{macro_light}（{macro_action}）\n" if macro_light else ""
     return f"""
-请基于以下股票客观快照，给出简洁、克制、偏重排雷与周期定位的分析（约180~260字，分三点：1. 估值与区间位置；2. 财务与经营排雷；3. 周期与跟踪要点）：
+{macro_line}请基于以下股票客观快照与近4季度/近5年趋势，给出简洁、克制、偏重排雷与周期定位的分析（约200~300字，分三点：1. 估值与区间位置；2. 4Q/5Y现金流与ROIC质量；3. 结合宏观灯号的周期与跟踪要点）：
 
-{metrics}
+快照：{metrics}
+历史明细：{trend_note}
 """.strip()
 
 
 # ---------------------------------------------------------
-# 4. 统一 AI 调用（Gemini / DeepSeek / 自定义 OpenAI 兼容接口）
+# 4. 统一 AI 调用
 # ---------------------------------------------------------
 def ask_ai_analysis(
     provider: str,
@@ -500,10 +949,7 @@ def ask_ai_analysis(
         return (response.text or "").strip()
 
     if provider == "DeepSeek":
-        client = OpenAI(
-            api_key=clean_key,
-            base_url="https://api.deepseek.com",
-        )
+        client = OpenAI(api_key=clean_key, base_url="https://api.deepseek.com")
         response = client.chat.completions.create(
             model=clean_model,
             messages=[
@@ -511,10 +957,7 @@ def ask_ai_analysis(
                     "role": "system",
                     "content": "你是一位严谨的多市场股票估值与排雷分析师，回答客观、简练、不夸大。",
                 },
-                {
-                    "role": "user",
-                    "content": prompt,
-                },
+                {"role": "user", "content": prompt},
             ],
             temperature=0.2,
         )
@@ -522,11 +965,8 @@ def ask_ai_analysis(
 
     if provider == "自定义 OpenAI 兼容接口":
         if not clean_url:
-            raise ValueError("请先在左侧边栏填入 Base URL（例如 https://api.groq.com/openai/v1）。")
-        client = OpenAI(
-            api_key=clean_key,
-            base_url=clean_url,
-        )
+            raise ValueError("请先在左侧边栏填入 Base URL。")
+        client = OpenAI(api_key=clean_key, base_url=clean_url)
         response = client.chat.completions.create(
             model=clean_model,
             messages=[
@@ -534,10 +974,7 @@ def ask_ai_analysis(
                     "role": "system",
                     "content": "你是一位严谨的多市场股票估值与排雷分析师，回答客观、简练、不夸大。",
                 },
-                {
-                    "role": "user",
-                    "content": prompt,
-                },
+                {"role": "user", "content": prompt},
             ],
             temperature=0.2,
         )
@@ -546,12 +983,49 @@ def ask_ai_analysis(
     raise ValueError(f"不支持的服务商：{provider}")
 
 
-# ---------------------------------------------------------
-# 5. 主界面：关键字查代码 + 可保存 Favorite 分组 + 先出财务简报 + 后跑 AI 分析
-# ---------------------------------------------------------
-st.title("📊 多市场股票批量排雷与周期分析（最多10只）")
+def _render_history_section(history_details: dict) -> None:
+    if not history_details:
+        return
+    st.subheader("1.5 近 4 季度 & 近 5 年趋势明细")
+    symbols = list(history_details.keys())
+    selected = st.selectbox("选择股票查看 4Q / 5Y 历史序列", options=symbols, key="hist_symbol_sel")
+    if not selected:
+        return
+    d = history_details[selected]
+    tab_4q, tab_5y = st.tabs(["近 4 个季度", "近 5 年年度"])
 
-with st.expander("🔍 用关键字搜公司代码（支持中/英文公司名或关键词）", expanded=True):
+    with tab_4q:
+        rec_4q = d.get("4Q_records") or {}
+        if rec_4q:
+            df_4q = pd.DataFrame(rec_4q).sort_index()
+            st.dataframe(df_4q, use_container_width=True)
+            numeric_cols = [c for c in ["营收", "净利润", "自由现金流"] if c in df_4q.columns]
+            if numeric_cols:
+                st.bar_chart(df_4q[numeric_cols])
+        else:
+            st.info("该标的暂无可用季度财报序列（常见于部分 REITs/ETF 或特定市场）。")
+
+    with tab_5y:
+        rec_5y = d.get("5Y_records") or {}
+        if rec_5y:
+            df_5y = pd.DataFrame(rec_5y).sort_index()
+            st.dataframe(df_5y, use_container_width=True)
+            cf_cols = [c for c in ["营收", "净利润", "自由现金流"] if c in df_5y.columns]
+            if cf_cols:
+                st.line_chart(df_5y[cf_cols])
+            if "近似ROIC(%)" in df_5y.columns:
+                st.caption("近似 ROIC（基于 EBIT×0.79 / (权益+总债-现金)，仅作横向趋势对照）")
+                st.line_chart(df_5y[["近似ROIC(%)"]])
+        else:
+            st.info("该标的暂无可用年度财报序列。")
+
+
+# ---------------------------------------------------------
+# 5. 主界面
+# ---------------------------------------------------------
+st.title("📊 多市场股票批量排雷与周期分析（最多10只 · 含 4Q/5Y & 宏观灯号）")
+
+with st.expander("🔍 用关键字搜公司代码（支持中/英文公司名或关键词）", expanded=False):
     col_kw, col_btn = st.columns([4, 1])
     with col_kw:
         keyword = st.text_input(
@@ -580,10 +1054,7 @@ with st.expander("🔍 用关键字搜公司代码（支持中/英文公司名�
         label_to_symbol = {
             option_labels[i]: candidates[i]["代码"] for i in range(len(candidates))
         }
-        picked_labels = st.multiselect(
-            "勾选要加入分析的代码：",
-            options=option_labels,
-        )
+        picked_labels = st.multiselect("勾选要加入分析的代码：", options=option_labels)
         if st.button("➕ 加入下方股票代码框"):
             picked_symbols = [label_to_symbol[lbl] for lbl in picked_labels]
             if not picked_symbols:
@@ -618,13 +1089,17 @@ with st.expander("⭐ 我的 Favorite 分组管理（支持增删改并保存到
 
     with col_g3:
         if st.button("💾 把当前输入框存为该组", use_container_width=True):
-            cleaned_list = parse_tickers(st.session_state.get("tickers_input", ""), max_count=10)
+            cleaned_list = parse_tickers(
+                st.session_state.get("tickers_input", ""), max_count=10
+            )
             if not cleaned_list:
                 st.warning("当前输入框没有有效股票代码。")
             else:
                 fav_dict[selected_group] = ", ".join(cleaned_list)
                 st.session_state["favorites"] = fav_dict
-                ok, msg, new_sha = save_favorites_to_github(fav_dict, st.session_state.get("favorites_sha"))
+                ok, msg, new_sha = save_favorites_to_github(
+                    fav_dict, st.session_state.get("favorites_sha")
+                )
                 st.session_state["favorites_sha"] = new_sha
                 st.session_state["favorites_status"] = msg
                 if ok:
@@ -644,12 +1119,16 @@ with st.expander("⭐ 我的 Favorite 分组管理（支持增删改并保存到
             if not g_name:
                 st.warning("先填一个新分组名称。")
             else:
-                cleaned_list = parse_tickers(st.session_state.get("tickers_input", ""), max_count=10)
+                cleaned_list = parse_tickers(
+                    st.session_state.get("tickers_input", ""), max_count=10
+                )
                 fav_dict[g_name] = ", ".join(cleaned_list) if cleaned_list else "GOOGL, MSFT"
                 st.session_state["favorites"] = fav_dict
                 st.session_state["active_fav_group"] = g_name
                 st.session_state["tickers_input"] = fav_dict[g_name]
-                ok, msg, new_sha = save_favorites_to_github(fav_dict, st.session_state.get("favorites_sha"))
+                ok, msg, new_sha = save_favorites_to_github(
+                    fav_dict, st.session_state.get("favorites_sha")
+                )
                 st.session_state["favorites_sha"] = new_sha
                 st.session_state["favorites_status"] = msg
                 st.rerun()
@@ -663,7 +1142,9 @@ with st.expander("⭐ 我的 Favorite 分组管理（支持增删改并保存到
                 st.session_state["favorites"] = fav_dict
                 st.session_state["active_fav_group"] = next_g
                 st.session_state["tickers_input"] = fav_dict[next_g]
-                ok, msg, new_sha = save_favorites_to_github(fav_dict, st.session_state.get("favorites_sha"))
+                ok, msg, new_sha = save_favorites_to_github(
+                    fav_dict, st.session_state.get("favorites_sha")
+                )
                 st.session_state["favorites_sha"] = new_sha
                 st.session_state["favorites_status"] = msg
                 st.rerun()
@@ -686,6 +1167,7 @@ raw_tickers = st.text_area(
 start_btn = st.button("🚀 先出财务简报并开始批量分析", type="primary")
 
 brief_section = st.container()
+history_section = st.container()
 ai_section = st.container()
 
 if start_btn:
@@ -697,11 +1179,12 @@ if start_btn:
     use_fh = data_source_mode == "yfinance 优先 + Finnhub 补缺"
     overview_rows = []
     valid_metrics = []
+    details_map = {}
 
     with brief_section:
-        st.subheader("1 客观财务简报与重要指标")
+        st.subheader("1 客观财务简报与重要指标（含 4Q/5Y 趋势）")
         brief_placeholder = st.empty()
-        brief_progress = st.progress(0, text="正在拉取财务简报与核心指标...")
+        brief_progress = st.progress(0, text="正在拉取财务简报与 4Q/5Y 趋势...")
 
         for idx, ticker in enumerate(tickers):
             brief_progress.progress(
@@ -709,13 +1192,15 @@ if start_btn:
                 text=f"正在拉取指标 ({idx + 1}/{len(tickers)})：{ticker}",
             )
             try:
-                metrics = fetch_stock_metrics(
+                metrics, detail = fetch_stock_metrics(
                     ticker,
                     use_finnhub=use_fh,
                     finnhub_token=finnhub_key,
+                    ttl_hours=cache_ttl_hours,
                 )
                 overview_rows.append(metrics)
                 valid_metrics.append(metrics)
+                details_map[ticker] = detail
             except Exception as e:
                 overview_rows.append({
                     "股票代码": ticker,
@@ -724,17 +1209,21 @@ if start_btn:
 
             brief_placeholder.dataframe(pd.DataFrame(overview_rows), use_container_width=True)
 
-        brief_progress.progress(1.0, text="财务简报已就绪。")
+        brief_progress.progress(1.0, text="财务简报与 4Q/5Y 趋势已就绪。")
 
     st.session_state["brief_df"] = pd.DataFrame(overview_rows)
     st.session_state["metrics_list"] = valid_metrics
+    st.session_state["history_details"] = details_map
     st.session_state["ai_reports"] = []
+
+    with history_section:
+        _render_history_section(details_map)
 
     with ai_section:
         st.subheader(f"2 AI 深度解读（{provider} · {model_name}）")
         if not api_key or not api_key.strip():
             st.info(
-                f"上方财务简报已生成。若需生成 AI 解读，请在左侧边栏填入 {provider} 的 API Key 后重新点击按钮。"
+                f"上方财务简报与 4Q/5Y 明细已生成。若需生成 AI 解读，请在左侧边栏填入 {provider} 的 API Key 后重新点击按钮。"
             )
         elif not valid_metrics:
             st.warning("没有可用的股票财务快照，跳过 AI 分析。")
@@ -750,7 +1239,12 @@ if start_btn:
                     text=f"正在 AI 分析 ({idx + 1}/{len(valid_metrics)})：{ticker} [{provider} / {model_name}]",
                 )
                 try:
-                    prompt = build_prompt(metrics)
+                    prompt = build_prompt(
+                        metrics,
+                        details_map.get(ticker),
+                        macro_light=macro_state["light"],
+                        macro_action=macro_state["action"],
+                    )
                     analysis_text = ask_ai_analysis(
                         provider=provider,
                         api_key=api_key,
@@ -773,8 +1267,12 @@ if start_btn:
 else:
     if st.session_state.get("brief_df") is not None:
         with brief_section:
-            st.subheader("1 客观财务简报与重要指标")
+            st.subheader("1 客观财务简报与重要指标（含 4Q/5Y 趋势）")
             st.dataframe(st.session_state["brief_df"], use_container_width=True)
+
+    if st.session_state.get("history_details"):
+        with history_section:
+            _render_history_section(st.session_state["history_details"])
 
     if st.session_state.get("ai_reports"):
         with ai_section:
