@@ -5,6 +5,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -58,7 +59,7 @@ DRIVE_SCOPE = "openid email https://www.googleapis.com/auth/drive.file"
 
 
 # ---------------------------------------------------------
-# 0. Google OAuth + 个人 Drive 读写（未登录仅会话，不碰公共 GitHub 仓库）
+# 0. Google OAuth + 个人 Drive 读写
 # ---------------------------------------------------------
 def _google_oauth_config() -> tuple[str, str, str]:
     client_id = str(st.secrets.get("GOOGLE_OAUTH_CLIENT_ID", "") or "").strip()
@@ -500,7 +501,9 @@ with st.sidebar:
             else selected_ds
         )
     else:
-        custom_base_url = st.text_input("Base URL", placeholder="https://api.groq.com/openai/v1")
+        custom_base_url = st.text_input(
+            "Base URL", placeholder="https://api.groq.com/openai/v1"
+        )
         api_key = st.text_input("粘贴 API Key", type="password")
         model_name = st.text_input("输入模型名称（Model ID）")
 
@@ -574,7 +577,9 @@ def search_companies_by_keyword(
                 if sym not in seen:
                     seen.add(sym)
                     items.append({"代码": sym, "名称": nm, "市场/交易所": exch, "类型": qt})
-    return items[:max_results], (f"已找到 {len(items[:max_results])} 条结果" if items else "未搜到匹配结果。")
+    return items[:max_results], (
+        f"已找到 {len(items[:max_results])} 条结果" if items else "未搜到匹配结果。"
+    )
 
 
 def parse_tickers(raw_text: str, max_count: int = 10) -> list[str]:
@@ -916,7 +921,12 @@ def fetch_stock_metrics(
     return row, detail
 
 
-def build_prompt(metrics: dict, detail: dict | None = None, macro_light: str = "", macro_action: str = "") -> str:
+def build_prompt(
+    metrics: dict,
+    detail: dict | None = None,
+    macro_light: str = "",
+    macro_action: str = "",
+) -> str:
     trend_note = json.dumps(detail or {}, ensure_ascii=False)
     macro_line = f"当前宏观灯号：{macro_light}（{macro_action}）\n" if macro_light else ""
     return (
@@ -926,25 +936,80 @@ def build_prompt(metrics: dict, detail: dict | None = None, macro_light: str = "
     )
 
 
-def ask_ai_analysis(provider: str, api_key: str, model_name: str, prompt: str, base_url: str = "") -> str:
+def _get_or_create_ai_client(
+    provider: str, api_key: str, base_url: str = "", force_new: bool = False
+):
+    clean_key = (api_key or "").strip()
+    clean_url = (
+        "https://api.deepseek.com"
+        if provider == "DeepSeek"
+        else (base_url or "").strip().rstrip("/")
+    )
+    cache_key = (
+        f"_ai_client_{provider}_"
+        + hashlib.sha256(f"{clean_key}|{clean_url}".encode("utf-8")).hexdigest()[:12]
+    )
+
+    client = None if force_new else st.session_state.get(cache_key)
+    if client is None:
+        old = st.session_state.get(cache_key)
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        if provider == "Gemini":
+            client = genai.Client(api_key=clean_key)
+        else:
+            if not clean_url:
+                raise ValueError("请先填入 Base URL。")
+            client = OpenAI(
+                api_key=clean_key, base_url=clean_url, timeout=45.0, max_retries=1
+            )
+        st.session_state[cache_key] = client
+    return client
+
+
+def ask_ai_analysis(
+    provider: str, api_key: str, model_name: str, prompt: str, base_url: str = ""
+) -> str:
     clean_key, clean_model = (api_key or "").strip(), (model_name or "").strip()
     if not clean_key:
         raise ValueError(f"请先在左侧边栏填入 {provider} 的 API Key。")
-    if provider == "Gemini":
-        resp = genai.Client(api_key=clean_key).models.generate_content(model=clean_model, contents=prompt)
-        return (resp.text or "").strip()
-    url = "https://api.deepseek.com" if provider == "DeepSeek" else (base_url or "").strip().rstrip("/")
-    if not url:
-        raise ValueError("请先填入 Base URL。")
-    resp = OpenAI(api_key=clean_key, base_url=url).chat.completions.create(
-        model=clean_model,
-        messages=[
-            {"role": "system", "content": "你是一位严谨的多市场股票估值与排雷分析师。"},
-            {"role": "user", "content": prompt},
-        ],
-        temperature=0.2,
-    )
-    return (resp.choices[0].message.content or "").strip()
+    if not clean_model:
+        raise ValueError("请先选择或输入模型名称。")
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        force_new = attempt > 0
+        try:
+            client = _get_or_create_ai_client(
+                provider, clean_key, base_url=base_url, force_new=force_new
+            )
+            if provider == "Gemini":
+                resp = client.models.generate_content(model=clean_model, contents=prompt)
+                return (resp.text or "").strip()
+            resp = client.chat.completions.create(
+                model=clean_model,
+                messages=[
+                    {"role": "system", "content": "你是一位严谨的多市场股票估值与排雷分析师。"},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.2,
+            )
+            return (resp.choices[0].message.content or "").strip()
+        except Exception as e:
+            last_err = e
+            msg = str(e).lower()
+            is_retryable = any(
+                k in msg
+                for k in ("client has been closed", "closed", "connection", "reset", "timeout")
+            )
+            if attempt == 0 and is_retryable:
+                time.sleep(1.5)
+                continue
+            raise
+    raise last_err or RuntimeError("AI 分析失败")
 
 
 def _sort_df_by_date_index(df: pd.DataFrame) -> pd.DataFrame:
@@ -961,7 +1026,9 @@ def _render_history_section(history_details: dict) -> None:
     symbols = list(history_details.keys())
     col_sel, col_cmp = st.columns([2, 3])
     with col_sel:
-        selected = st.selectbox("单只查看（4Q / 5Y 完整序列）", options=symbols, key="hist_symbol_sel")
+        selected = st.selectbox(
+            "单只查看（4Q / 5Y 完整序列）", options=symbols, key="hist_symbol_sel"
+        )
     with col_cmp:
         compare_syms = st.multiselect(
             "多只并排对比（5Y ROE% / 资产负债率% / 近似ROIC%）",
@@ -977,7 +1044,9 @@ def _render_history_section(history_details: dict) -> None:
             if rec_4q:
                 df_4q = _sort_df_by_date_index(pd.DataFrame(rec_4q))
                 st.dataframe(df_4q, use_container_width=True)
-                cols = [c for c in ["营收(M)", "净利润(M)", "自由现金流(M)"] if c in df_4q.columns]
+                cols = [
+                    c for c in ["营收(M)", "净利润(M)", "自由现金流(M)"] if c in df_4q.columns
+                ]
                 if cols:
                     st.bar_chart(df_4q[cols])
             else:
@@ -987,10 +1056,14 @@ def _render_history_section(history_details: dict) -> None:
             if rec_5y:
                 df_5y = _sort_df_by_date_index(pd.DataFrame(rec_5y))
                 st.dataframe(df_5y, use_container_width=True)
-                cf_cols = [c for c in ["营收(M)", "净利润(M)", "自由现金流(M)"] if c in df_5y.columns]
+                cf_cols = [
+                    c for c in ["营收(M)", "净利润(M)", "自由现金流(M)"] if c in df_5y.columns
+                ]
                 if cf_cols:
                     st.line_chart(df_5y[cf_cols])
-                ratio_cols = [c for c in ["近似ROIC(%)", "ROE(%)", "资产负债率(%)"] if c in df_5y.columns]
+                ratio_cols = [
+                    c for c in ["近似ROIC(%)", "ROE(%)", "资产负债率(%)"] if c in df_5y.columns
+                ]
                 if ratio_cols:
                     st.line_chart(df_5y[ratio_cols])
             else:
@@ -998,7 +1071,12 @@ def _render_history_section(history_details: dict) -> None:
     if len(compare_syms) >= 2:
         for metric_key in ["ROE(%)", "资产负债率(%)", "近似ROIC(%)"]:
             merged = {
-                sym: (((history_details.get(sym) or {}).get("5Y_records_M") or {}).get(metric_key) or {})
+                sym: (
+                    ((history_details.get(sym) or {}).get("5Y_records_M") or {}).get(
+                        metric_key
+                    )
+                    or {}
+                )
                 for sym in compare_syms
             }
             merged = {k: v for k, v in merged.items() if v}
@@ -1015,17 +1093,26 @@ st.title("📊 多市场股票批量排雷与周期分析（Google Drive 个人�
 auth_col1, auth_col2 = st.columns([5, 2])
 with auth_col1:
     if st.session_state.get("gdrive_token"):
-        st.success(f"已连接 Google Drive：{st.session_state.get('google_email', '已登录用户')}")
+        st.success(
+            f"已连接 Google Drive：{st.session_state.get('google_email', '已登录用户')}"
+        )
     else:
         login_url, login_hint = build_google_login_url()
         if login_url:
-            st.link_button("🔐 使用 Google 登录并同步个人 Drive", login_url, use_container_width=False)
+            st.link_button(
+                "🔐 使用 Google 登录并同步个人 Drive", login_url, use_container_width=False
+            )
         else:
             st.info(login_hint or "未配置 Google OAuth，当前仅使用浏览器会话。")
 with auth_col2:
     if st.session_state.get("gdrive_token"):
         if st.button("退出 Google 登录", use_container_width=True):
-            for k in ["gdrive_token", "gdrive_file_id", "google_email", "favorites_loaded_for"]:
+            for k in [
+                "gdrive_token",
+                "gdrive_file_id",
+                "google_email",
+                "favorites_loaded_for",
+            ]:
                 st.session_state.pop(k, None)
             st.rerun()
 
@@ -1037,20 +1124,27 @@ with st.expander("🔍 用关键字搜公司代码", expanded=False):
         do_search = st.button("搜索代码", use_container_width=True)
     if do_search:
         rows, status_msg = search_companies_by_keyword(keyword, max_results=8)
-        st.session_state["search_candidates"], st.session_state["search_status"] = rows, status_msg
+        st.session_state["search_candidates"], st.session_state["search_status"] = (
+            rows,
+            status_msg,
+        )
     if st.session_state.get("search_status"):
         st.caption(st.session_state["search_status"])
     candidates = st.session_state.get("search_candidates", [])
     if candidates:
         st.dataframe(pd.DataFrame(candidates), use_container_width=True, hide_index=True)
-        labels = [f"{c['代码']} | {c['名称']} ({c['市场/交易所']})" for c in candidates]
+        labels = [
+            f"{c['代码']} | {c['名称']} ({c['市场/交易所']})" for c in candidates
+        ]
         label_map = {labels[i]: candidates[i]["代码"] for i in range(len(candidates))}
         picked = st.multiselect("勾选要加入分析的代码：", options=labels)
         if st.button("➕ 加入下方股票代码框"):
             append_tickers_to_input([label_map[lbl] for lbl in picked])
             st.rerun()
 
-with st.expander("⭐ 我的 Favorite 分组管理（个人 Google Drive / 会话隔离）", expanded=True):
+with st.expander(
+    "⭐ 我的 Favorite 分组管理（个人 Google Drive / 会话隔离）", expanded=True
+):
     fav_dict = st.session_state["favorites"]
     group_names = list(fav_dict.keys())
     cur_group = st.session_state.get("active_fav_group", group_names[0])
@@ -1059,7 +1153,9 @@ with st.expander("⭐ 我的 Favorite 分组管理（个人 Google Drive / 会�
 
     col_g1, col_g2, col_g3 = st.columns([3, 2, 2])
     with col_g1:
-        selected_group = st.selectbox("选择 Favorite 分组", options=group_names, index=group_names.index(cur_group))
+        selected_group = st.selectbox(
+            "选择 Favorite 分组", options=group_names, index=group_names.index(cur_group)
+        )
         if selected_group != st.session_state.get("active_fav_group"):
             st.session_state["active_fav_group"] = selected_group
             st.session_state["tickers_input"] = fav_dict[selected_group]
@@ -1070,7 +1166,9 @@ with st.expander("⭐ 我的 Favorite 分组管理（个人 Google Drive / 会�
             st.rerun()
     with col_g3:
         if st.button("💾 保存到我的 Drive", use_container_width=True):
-            cleaned = parse_tickers(st.session_state.get("tickers_input", ""), max_count=10)
+            cleaned = parse_tickers(
+                st.session_state.get("tickers_input", ""), max_count=10
+            )
             if not cleaned:
                 st.warning("当前输入框没有有效股票代码。")
             else:
@@ -1086,7 +1184,9 @@ with st.expander("⭐ 我的 Favorite 分组管理（个人 Google Drive / 会�
         if st.button("➕ 新建分组", use_container_width=True):
             g_name = (new_group_name or "").strip()
             if g_name:
-                cleaned = parse_tickers(st.session_state.get("tickers_input", ""), max_count=10)
+                cleaned = parse_tickers(
+                    st.session_state.get("tickers_input", ""), max_count=10
+                )
                 fav_dict[g_name] = ", ".join(cleaned) if cleaned else "GOOGL, MSFT"
                 st.session_state["active_fav_group"] = g_name
                 st.session_state["tickers_input"] = fav_dict[g_name]
@@ -1106,7 +1206,9 @@ with st.expander("⭐ 我的 Favorite 分组管理（个人 Google Drive / 会�
     if st.session_state.get("favorites_status"):
         st.caption(st.session_state["favorites_status"])
 
-raw_tickers = st.text_area("输入股票代码（逗号或换行分隔，最多10只）：", key="tickers_input", height=90)
+raw_tickers = st.text_area(
+    "输入股票代码（逗号或换行分隔，最多10只）：", key="tickers_input", height=90
+)
 start_btn = st.button("🚀 先出财务简报并开始批量分析", type="primary")
 
 brief_section, history_section, ai_section = st.container(), st.container(), st.container()
@@ -1124,9 +1226,16 @@ if start_btn:
         ph = st.empty()
         prog = st.progress(0, text="正在拉取财务简报...")
         for idx, ticker in enumerate(tickers):
-            prog.progress(idx / len(tickers), text=f"({idx + 1}/{len(tickers)}) {ticker}")
+            prog.progress(
+                idx / len(tickers), text=f"({idx + 1}/{len(tickers)}) {ticker}"
+            )
             try:
-                m, d = fetch_stock_metrics(ticker, use_finnhub=use_fh, finnhub_token=finnhub_key, ttl_hours=cache_ttl_hours)
+                m, d = fetch_stock_metrics(
+                    ticker,
+                    use_finnhub=use_fh,
+                    finnhub_token=finnhub_key,
+                    ttl_hours=cache_ttl_hours,
+                )
                 overview_rows.append(m)
                 valid_metrics.append(m)
                 details_map[ticker] = d
@@ -1149,20 +1258,34 @@ if start_btn:
             reports = []
             prog_ai = st.progress(0, text="开始 AI 分析...")
             for idx, m in enumerate(valid_metrics):
-                prog_ai.progress(idx / len(valid_metrics), text=f"AI 分析 ({idx + 1}/{len(valid_metrics)})：{m['股票代码']}")
+                prog_ai.progress(
+                    idx / len(valid_metrics),
+                    text=f"AI 分析 ({idx + 1}/{len(valid_metrics)})：{m['股票代码']}",
+                )
                 try:
                     txt = ask_ai_analysis(
-                        provider, api_key, model_name,
-                        build_prompt(m, details_map.get(m["股票代码"]), macro_state["light"], macro_state["action"]),
+                        provider,
+                        api_key,
+                        model_name,
+                        build_prompt(
+                            m,
+                            details_map.get(m["股票代码"]),
+                            macro_state["light"],
+                            macro_state["action"],
+                        ),
                         custom_base_url,
                     )
                     reports.append((m["股票代码"], m.get("名称", m["股票代码"]), txt))
-                    with st.expander(f"{m['股票代码']} — {m.get('名称', m['股票代码'])}", expanded=True):
+                    with st.expander(
+                        f"{m['股票代码']} — {m.get('名称', m['股票代码'])}", expanded=True
+                    ):
                         st.markdown(txt)
                 except Exception as e:
-                    st.warning(f"{m['股票代码']} AI 分析跳过：{e}")
+                    st.warning(
+                        f"{m['股票代码']} AI 分析跳过（{type(e).__name__}）：{e}"
+                    )
                 if idx < len(valid_metrics) - 1:
-                    time.sleep(1.0)
+                    time.sleep(1.5)
             prog_ai.progress(1.0, text="AI 批量分析完成。")
             st.session_state["ai_reports"] = reports
         else:
